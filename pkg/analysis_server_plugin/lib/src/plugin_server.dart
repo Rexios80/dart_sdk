@@ -22,13 +22,14 @@ import 'package:analyzer/dart/analysis/analysis_context.dart';
 import 'package:analyzer/dart/analysis/analysis_context_collection.dart';
 import 'package:analyzer/dart/analysis/results.dart';
 import 'package:analyzer/dart/analysis/session.dart';
-import 'package:analyzer/dart/ast/ast.dart';
 import 'package:analyzer/diagnostic/diagnostic.dart';
 import 'package:analyzer/error/error.dart';
 import 'package:analyzer/error/listener.dart';
 import 'package:analyzer/file_system/file_system.dart';
 import 'package:analyzer/file_system/overlay_file_system.dart';
 import 'package:analyzer/instrumentation/instrumentation.dart';
+import 'package:analyzer/source/file_source.dart';
+import 'package:analyzer/source/line_info.dart';
 import 'package:analyzer/src/analysis_options/analysis_options.dart';
 import 'package:analyzer/src/analysis_rule/rule_context.dart';
 import 'package:analyzer/src/dart/analysis/analysis_context_collection.dart';
@@ -42,6 +43,7 @@ import 'package:analyzer/src/dart/element/type_system.dart';
 import 'package:analyzer/src/ignore_comments/ignore_info.dart';
 import 'package:analyzer/src/lint/config.dart';
 import 'package:analyzer/src/lint/linter_visitor.dart';
+import 'package:analyzer/src/lint/pub.dart';
 import 'package:analyzer/src/lint/registry.dart';
 import 'package:analyzer/src/util/file_paths.dart' as file_paths;
 import 'package:analyzer_plugin/channel/channel.dart';
@@ -328,6 +330,7 @@ class PluginServer {
     _sdkPath = parameters.sdkPath;
     return protocol.PluginVersionCheckResult(true, 'Plugin Server', '0.0.1', [
       '*.dart',
+      file_paths.pubspecYaml,
     ]);
   }
 
@@ -365,17 +368,12 @@ class PluginServer {
     required AnalysisContextCollectionImpl contextCollection,
   }) async {
     await _forAnalysisContexts(contextCollection, (analysisContext) async {
-      final driver = analysisContext.driver;
-      var paths = analysisContext.contextRoot
-          .analyzedFiles()
-          // TODO(srawlins): Enable analysis on other files, even if only
-          // YAML files for analysis options and pubspec analysis and quick
-          // fixes.
-          .where((p) => file_paths.isDart(_resourceProvider.pathContext, p))
-          .toSet();
-
-      for (var path in paths) {
-        driver.addFile(path);
+      for (var path in analysisContext.contextRoot.analyzedFiles()) {
+        if (file_paths.isDart(_resourceProvider.pathContext, path)) {
+          analysisContext.driver.addFile(path);
+        } else {
+          _analyzePubspecIfNeeded(analysisContext, path);
+        }
       }
     });
   }
@@ -398,16 +396,10 @@ class PluginServer {
     // A mapping from each diagnostic code to its configured severity.
     var severityMapping = <DiagnosticCode, protocol.AnalysisErrorSeverity?>{};
 
-    var protocolConfigs = _getConfigurationsForFile(
+    var configurations = _getConfigurationsForFile(
       context.definingUnit.file.path,
+      analysisOptions,
     );
-    var configurations = [
-      if (protocolConfigs != null)
-        for (var entry in protocolConfigs.entries)
-          _toAnalyzerConfiguration(entry.key, entry.value)
-      else
-        ...analysisOptions.pluginConfigurations,
-    ];
 
     for (var configuration in configurations) {
       // TODO(srawlins): Enable timing similar to what the linter package's
@@ -460,26 +452,12 @@ class PluginServer {
       for (var diagnostic in diagnostics) {
         unitDiagnosticsAndAnalysisErrors.add((
           diagnostic: diagnostic,
-          analysisError: protocol.AnalysisError(
-            severityMapping[diagnostic.diagnosticCode] ??
-                protocol.AnalysisErrorSeverity.INFO,
-            protocol.AnalysisErrorType.STATIC_WARNING,
-            _locationFor(unitContext.unit, unitContext.file.path, diagnostic),
-            diagnostic.message,
-            diagnostic.diagnosticCode.lowerCaseName,
-            correction: diagnostic.correctionMessage,
-            contextMessages: diagnostic.contextMessages
-                .map(
-                  (message) => newDiagnosticMessage(
-                    message,
-                    analysisContext.currentSession,
-                    lineInfo: message.filePath == unitContext.file.path
-                        ? unitContext.unit.lineInfo
-                        : null,
-                  ),
-                )
-                .nonNulls
-                .toList(),
+          analysisError: _analysisErrorFor(
+            diagnostic,
+            analysisContext,
+            unitContext.file.path,
+            unitContext.unit.lineInfo,
+            severityMapping[diagnostic.diagnosticCode],
             // TODO(srawlins): Use a valid value here.
             hasFix: true,
           ),
@@ -512,37 +490,74 @@ class PluginServer {
     }
   }
 
+  void _analyzePubspecIfNeeded(
+    DriverBasedAnalysisContext context,
+    String path,
+  ) {
+    if (!file_paths.isPubspecYaml(_resourceProvider.pathContext, path) ||
+        !context.contextRoot.isAnalyzed(path)) {
+      return;
+    }
+
+    var file = _resourceProvider.getFile(path);
+    var options = context.driver.getAnalysisOptionsForFile(file);
+    var errors = <protocol.AnalysisError>[];
+    // Only parse the file if an enabled rule has a pubspec visitor.
+    late final content = file.exists ? file.readAsStringSync() : '';
+    late final pubspec = Pubspec.parse(
+      content,
+      sourceUrl: file.toUri(),
+      resourceProvider: _resourceProvider,
+    );
+    late final lineInfo = LineInfo.fromContent(content);
+    late final ignoreInfo = IgnoreInfo.forYaml(content, lineInfo);
+    for (var configuration in _getConfigurationsForFile(path, options)) {
+      var name = configuration.name;
+      runZonedGuarded(
+        () {
+          var listener = RecordingDiagnosticListener();
+          late final reporter = DiagnosticReporter(listener, FileSource(file));
+          for (var rule in _enabledRules(configuration)) {
+            if (rule.pubspecVisitor case var visitor?) {
+              rule.reporter = reporter;
+              pubspec.accept(visitor);
+            }
+          }
+          for (var diagnostic in listener.diagnostics) {
+            if (ignoreInfo.ignored(diagnostic, pluginName: name)) continue;
+            errors.add(
+              _analysisErrorFor(
+                diagnostic,
+                context,
+                path,
+                lineInfo,
+                _configuredSeverity(configuration, diagnostic.diagnosticCode),
+                hasFix: false,
+              ),
+            );
+          }
+        },
+        _zoneOnErrorHandler,
+        zoneSpecification: ZoneSpecification(
+          print: (_, _, _, line) => _print(name, line),
+        ),
+      );
+    }
+    _channel.sendNotification(
+      protocol.AnalysisErrorsParams(path, errors).toNotification(),
+    );
+  }
+
   /// Whether this plugin isolate can rely on _parsed_ analysis results to
   /// analyze [libraryPath], such that none of the enabled rules require full
   /// resolution.
   bool _canUseParsedResult(
     AnalysisOptionsImpl analysisOptions,
     String libraryPath,
-  ) {
-    var protocolConfigs = _getConfigurationsForFile(libraryPath);
-    var configurations = [
-      if (protocolConfigs != null)
-        for (var entry in protocolConfigs.entries)
-          _toAnalyzerConfiguration(entry.key, entry.value)
-      else
-        ...analysisOptions.pluginConfigurations,
-    ];
-
-    for (var configuration in configurations) {
-      if (!configuration.isEnabled) continue;
-      RegistryBase? registry = registries[configuration.name.toLowerCase()];
-      if (registry == null) {
-        if (!_useGlobalRegistry) continue;
-        registry = Registry.ruleRegistry;
-      }
-      var rules = registry.enabled({
-        for (var entry in configuration.diagnosticConfigs.entries)
-          entry.key.toLowerCase(): entry.value,
-      });
-      if (rules.any((r) => !r.canUseParsedResult)) return false;
-    }
-    return true;
-  }
+  ) => _getConfigurationsForFile(
+    libraryPath,
+    analysisOptions,
+  ).expand(_enabledRules).every((rule) => rule.canUseParsedResult);
 
   /// Computes diagnostics for the plugin configured with [configuration].
   ///
@@ -560,20 +575,8 @@ class PluginServer {
     required Map<DiagnosticCode, protocol.AnalysisErrorSeverity?>
     severityMapping,
   }) {
-    if (!configuration.isEnabled) return;
-    RegistryBase? registry = registries[configuration.name.toLowerCase()];
-    if (registry == null) {
-      if (!_useGlobalRegistry) {
-        return;
-      }
-      // Only use the global registry if the `.new` constructor was used (by
-      // older Dart SDKs). We'll remove this when we break from that API.
-      registry = Registry.ruleRegistry;
-    }
-    var rules = registry.enabled({
-      for (var entry in configuration.diagnosticConfigs.entries)
-        entry.key.toLowerCase(): entry.value,
-    });
+    var rules = _enabledRules(configuration);
+    if (rules.isEmpty) return;
 
     for (var code in rules.expand((r) => r.diagnosticCodes)) {
       pluginCodeMapping.putIfAbsent(code, () => configuration.name);
@@ -712,6 +715,20 @@ class PluginServer {
     );
   }
 
+  Iterable<AbstractAnalysisRule> _enabledRules(
+    PluginConfiguration configuration,
+  ) {
+    if (!configuration.isEnabled) return const [];
+    var registry =
+        registries[configuration.name.toLowerCase()] ??
+        (_useGlobalRegistry ? Registry.ruleRegistry : null);
+    if (registry == null) return const [];
+    return registry.enabled({
+      for (var entry in configuration.diagnosticConfigs.entries)
+        entry.key.toLowerCase(): entry.value,
+    });
+  }
+
   /// Invokes [fn] first for priority analysis contexts, then for the rest.
   Future<void> _forAnalysisContexts(
     AnalysisContextCollectionImpl contextCollection,
@@ -731,15 +748,16 @@ class PluginServer {
     }
   }
 
-  /// Returns the map of plugin configurations for the given [filePath].
+  /// Returns the plugin configurations for the given [filePath].
   ///
   /// Since there could be nested directories with different configuration sets,
   /// we find the "best matching" directory in [_configurations].
   ///
   /// The best matching path is the most specific one (i.e., the longest path)
   /// that is either identical to [filePath] or contains [filePath].
-  Map<String, protocol.PluginConfiguration>? _getConfigurationsForFile(
+  List<PluginConfiguration> _getConfigurationsForFile(
     String filePath,
+    AnalysisOptionsImpl options,
   ) {
     String? bestMatchingPath;
     for (var path in _configurations.keys) {
@@ -750,10 +768,12 @@ class PluginServer {
         }
       }
     }
-    if (bestMatchingPath != null) {
-      return _configurations[bestMatchingPath];
-    }
-    return null;
+    var configs = _configurations[bestMatchingPath];
+    if (configs == null) return options.pluginConfigurations;
+    return [
+      for (var entry in configs.entries)
+        _toAnalyzerConfiguration(entry.key, entry.value),
+    ];
   }
 
   /// Computes the response for the given [request].
@@ -1049,12 +1069,14 @@ class PluginServer {
         final driver = analysisContext.driver;
         for (var path in modifiedPaths) {
           driver.changeFile(path);
+          _analyzePubspecIfNeeded(analysisContext, path);
         }
         for (var path in removedPaths) {
           driver.removeFile(path);
         }
         for (var path in addedPaths) {
           driver.addFile(path);
+          _analyzePubspecIfNeeded(analysisContext, path);
         }
       });
       for (var path in removedPaths) {
@@ -1240,17 +1262,19 @@ class PluginServer {
     );
   }
 
-  static protocol.Location _locationFor(
-    CompilationUnit unit,
-    String path,
+  static protocol.AnalysisError _analysisErrorFor(
     Diagnostic diagnostic,
-  ) {
-    var lineInfo = unit.lineInfo;
+    AnalysisContext context,
+    String path,
+    LineInfo lineInfo,
+    protocol.AnalysisErrorSeverity? severity, {
+    required bool hasFix,
+  }) {
     var startLocation = lineInfo.getLocation(diagnostic.offset);
     var endLocation = lineInfo.getLocation(
       diagnostic.offset + diagnostic.length,
     );
-    return protocol.Location(
+    var location = protocol.Location(
       path,
       diagnostic.offset,
       diagnostic.length,
@@ -1258,6 +1282,25 @@ class PluginServer {
       startLocation.columnNumber,
       endLine: endLocation.lineNumber,
       endColumn: endLocation.columnNumber,
+    );
+    return protocol.AnalysisError(
+      severity ?? protocol.AnalysisErrorSeverity.INFO,
+      protocol.AnalysisErrorType.STATIC_WARNING,
+      location,
+      diagnostic.message,
+      diagnostic.diagnosticCode.lowerCaseName,
+      correction: diagnostic.correctionMessage,
+      contextMessages: diagnostic.contextMessages
+          .map(
+            (message) => newDiagnosticMessage(
+              message,
+              context.currentSession,
+              lineInfo: message.filePath == path ? lineInfo : null,
+            ),
+          )
+          .nonNulls
+          .toList(),
+      hasFix: hasFix,
     );
   }
 }

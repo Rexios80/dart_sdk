@@ -144,9 +144,15 @@ class IgnoreInfo {
     Iterable<IgnoredDiagnosticName> diagnosticNamesInMatch(RegExpMatch match) {
       var ignored = match.namedGroup('ignored')!;
       var offset = match.start;
-      return _trimmedCommaSeparatedMatcher
-          .allMatches(ignored)
-          .map((m) => IgnoredDiagnosticName(m[0]!, offset + m.start));
+      return _trimmedCommaSeparatedMatcher.allMatches(ignored).map((m) {
+        var name = m[0]!;
+        var slash = name.indexOf('/');
+        return IgnoredDiagnosticName(
+          name.substring(slash + 1),
+          offset + m.start,
+          pluginName: slash < 0 ? null : name.substring(0, slash),
+        );
+      });
     }
 
     for (var match in _yamlIgnoreForFileMatcher.allMatches(content)) {
