@@ -368,12 +368,11 @@ class PluginServer {
     required AnalysisContextCollectionImpl contextCollection,
   }) async {
     await _forAnalysisContexts(contextCollection, (analysisContext) async {
-      var pathContext = _resourceProvider.pathContext;
       for (var path in analysisContext.contextRoot.analyzedFiles()) {
-        if (file_paths.isDart(pathContext, path)) {
+        if (file_paths.isDart(_resourceProvider.pathContext, path)) {
           analysisContext.driver.addFile(path);
-        } else if (file_paths.isPubspecYaml(pathContext, path)) {
-          _analyzePubspec(analysisContext, path);
+        } else {
+          _analyzePubspecIfNeeded(analysisContext, path);
         }
       }
     });
@@ -397,7 +396,7 @@ class PluginServer {
     // A mapping from each diagnostic code to its configured severity.
     var severityMapping = <DiagnosticCode, protocol.AnalysisErrorSeverity?>{};
 
-    var configurations = _configurationsFor(
+    var configurations = _getConfigurationsForFile(
       context.definingUnit.file.path,
       analysisOptions,
     );
@@ -491,7 +490,15 @@ class PluginServer {
     }
   }
 
-  void _analyzePubspec(DriverBasedAnalysisContext context, String path) {
+  void _analyzePubspecIfNeeded(
+    DriverBasedAnalysisContext context,
+    String path,
+  ) {
+    if (!file_paths.isPubspecYaml(_resourceProvider.pathContext, path) ||
+        !context.contextRoot.isAnalyzed(path)) {
+      return;
+    }
+
     var file = _resourceProvider.getFile(path);
     var options = context.driver.getAnalysisOptionsForFile(file);
     var errors = <protocol.AnalysisError>[];
@@ -504,7 +511,8 @@ class PluginServer {
     );
     late final lineInfo = LineInfo.fromContent(content);
     late final ignoreInfo = IgnoreInfo.forYaml(content, lineInfo);
-    for (var configuration in _configurationsFor(path, options)) {
+    for (var configuration in _getConfigurationsForFile(path, options)) {
+      var name = configuration.name;
       runZonedGuarded(
         () {
           var listener = RecordingDiagnosticListener();
@@ -516,12 +524,7 @@ class PluginServer {
             }
           }
           for (var diagnostic in listener.diagnostics) {
-            if (ignoreInfo.ignored(
-              diagnostic,
-              pluginName: configuration.name,
-            )) {
-              continue;
-            }
+            if (ignoreInfo.ignored(diagnostic, pluginName: name)) continue;
             errors.add(
               _analysisErrorFor(
                 diagnostic,
@@ -536,7 +539,7 @@ class PluginServer {
         },
         _zoneOnErrorHandler,
         zoneSpecification: ZoneSpecification(
-          print: (_, _, _, line) => _print(configuration.name, line),
+          print: (_, _, _, line) => _print(name, line),
         ),
       );
     }
@@ -551,16 +554,10 @@ class PluginServer {
   bool _canUseParsedResult(
     AnalysisOptionsImpl analysisOptions,
     String libraryPath,
-  ) {
-    for (var configuration in _configurationsFor(
-      libraryPath,
-      analysisOptions,
-    )) {
-      var rules = _enabledRules(configuration);
-      if (rules.any((r) => !r.canUseParsedResult)) return false;
-    }
-    return true;
-  }
+  ) => _getConfigurationsForFile(
+    libraryPath,
+    analysisOptions,
+  ).expand(_enabledRules).every((rule) => rule.canUseParsedResult);
 
   /// Computes diagnostics for the plugin configured with [configuration].
   ///
@@ -649,18 +646,6 @@ class PluginServer {
     ).afterLibrary();
   }
 
-  List<PluginConfiguration> _configurationsFor(
-    String path,
-    AnalysisOptionsImpl options,
-  ) {
-    var configs = _getConfigurationsForFile(path);
-    if (configs == null) return options.pluginConfigurations;
-    return [
-      for (var entry in configs.entries)
-        _toAnalyzerConfiguration(entry.key, entry.value),
-    ];
-  }
-
   /// Converts the severity of [code] into a [protocol.AnalysisErrorSeverity].
   protocol.AnalysisErrorSeverity? _configuredSeverity(
     PluginConfiguration configuration,
@@ -734,12 +719,10 @@ class PluginServer {
     PluginConfiguration configuration,
   ) {
     if (!configuration.isEnabled) return const [];
-    RegistryBase? registry = registries[configuration.name.toLowerCase()];
-    if (registry == null) {
-      // Only older SDKs using PluginServer.new need the global registry.
-      if (!_useGlobalRegistry) return const [];
-      registry = Registry.ruleRegistry;
-    }
+    var registry =
+        registries[configuration.name.toLowerCase()] ??
+        (_useGlobalRegistry ? Registry.ruleRegistry : null);
+    if (registry == null) return const [];
     return registry.enabled({
       for (var entry in configuration.diagnosticConfigs.entries)
         entry.key.toLowerCase(): entry.value,
@@ -765,15 +748,16 @@ class PluginServer {
     }
   }
 
-  /// Returns the map of plugin configurations for the given [filePath].
+  /// Returns the plugin configurations for the given [filePath].
   ///
   /// Since there could be nested directories with different configuration sets,
   /// we find the "best matching" directory in [_configurations].
   ///
   /// The best matching path is the most specific one (i.e., the longest path)
   /// that is either identical to [filePath] or contains [filePath].
-  Map<String, protocol.PluginConfiguration>? _getConfigurationsForFile(
+  List<PluginConfiguration> _getConfigurationsForFile(
     String filePath,
+    AnalysisOptionsImpl options,
   ) {
     String? bestMatchingPath;
     for (var path in _configurations.keys) {
@@ -784,10 +768,12 @@ class PluginServer {
         }
       }
     }
-    if (bestMatchingPath != null) {
-      return _configurations[bestMatchingPath];
-    }
-    return null;
+    var configs = _configurations[bestMatchingPath];
+    if (configs == null) return options.pluginConfigurations;
+    return [
+      for (var entry in configs.entries)
+        _toAnalyzerConfiguration(entry.key, entry.value),
+    ];
   }
 
   /// Computes the response for the given [request].
@@ -1083,18 +1069,14 @@ class PluginServer {
         final driver = analysisContext.driver;
         for (var path in modifiedPaths) {
           driver.changeFile(path);
+          _analyzePubspecIfNeeded(analysisContext, path);
         }
         for (var path in removedPaths) {
           driver.removeFile(path);
         }
         for (var path in addedPaths) {
           driver.addFile(path);
-        }
-        for (var path in modifiedPaths.followedBy(addedPaths)) {
-          if (file_paths.isPubspecYaml(_resourceProvider.pathContext, path) &&
-              analysisContext.contextRoot.isAnalyzed(path)) {
-            _analyzePubspec(analysisContext, path);
-          }
+          _analyzePubspecIfNeeded(analysisContext, path);
         }
       });
       for (var path in removedPaths) {
